@@ -176,7 +176,7 @@ async function refreshToken(env, user) {
     }),
   });
   const data = await res.json();
-  if (!res.ok) throw Object.assign(new Error(data.error_description || data.error), { reauth: true });
+  if (!res.ok) throw Object.assign(new Error(data.error_description || data.error), { reauth: data.error === "invalid_grant", status: 502 });
   user.access_token = data.access_token;
   user.expires_at = Date.now() + data.expires_in * 1e3;
   await putUser(env, user);
@@ -227,7 +227,8 @@ function clearedHeaders() {
 }
 
 async function login(req, url, env) {
-  const linkMode = url.searchParams.get("link") === "1" && !!(await session(req, env));
+  const linkMode = url.searchParams.get("link") === "1";
+  if (linkMode && !(await session(req, env))) return sessionExpiredPage();
   const state = (linkMode ? "ln" : "lo") + randomToken(14);
   await env.KV.put(`state:${state}`, "1", { expirationTtl: 600 });
   const p = new URLSearchParams({
@@ -252,7 +253,7 @@ async function callback(req, url, env) {
   await env.KV.delete(`state:${state}`);
   const linkMode = state.startsWith("ln");
   const sessUser = linkMode ? await session(req, env) : null;
-  if (linkMode && !sessUser) return errPage("Session expired", "Sign in again, then use Link another account.");
+  if (linkMode && !sessUser) return sessionExpiredPage();
 
   const res = await fetch(GOOGLE_TOKEN, {
     method: "POST",
@@ -730,8 +731,8 @@ dialog p{margin:0 0 18px;color:var(--ink2)}
 dialog .row{justify-content:flex-end}
 
 @media(max-width:900px){
-  .hero-in{grid-template-columns:1fr;gap:40px;padding:48px 22px 72px}
-  .docs{grid-template-columns:1fr;gap:24px}
+  .hero-in{grid-template-columns:minmax(0,1fr);gap:40px;padding:48px 22px 72px}
+  .docs{grid-template-columns:minmax(0,1fr);gap:24px}
   .toc{position:static;display:flex;overflow-x:auto;gap:6px;padding-bottom:6px}
   .toc a{white-space:nowrap;border:1px solid var(--line)}
   .dash{grid-template-columns:1fr}
@@ -744,7 +745,17 @@ dialog .row{justify-content:flex-end}
   .arr{transform:rotate(90deg);margin:0}
   .sec{padding-top:64px}
 }
-@media(max-width:480px){.nav-links{gap:12px}.hide-s{display:none}}
+#action-error:not(:empty){margin:16px auto;padding:0 16px;color:var(--dg)}
+.state,.ph,.flash,.route code,.doc p{overflow-wrap:anywhere}
+@media(max-width:480px){
+  .nav{padding-inline:14px;flex-wrap:wrap}
+  .nav-links{gap:12px}.hide-s{display:none}
+  .dash,.docs,.hero-in{padding-inline:14px}
+  .bar{flex-wrap:wrap}.bar input{flex-basis:100%}
+  .bar .btn{flex:1}.acct-id{max-width:100%}
+  .dash input{font-size:16px}
+  .foot .sp{flex-basis:100%}
+}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 `;
 
@@ -764,7 +775,17 @@ $$("[data-tabs]").forEach(g=>{const tabs=$$("[role=tab]",g);
 // Dashboard controller.
 const DASH_JS = String.raw`(()=>{
 const $=(s,r=document)=>r.querySelector(s);
-const post=(u,b)=>fetch(u,{method:"POST",headers:{"x-requested-with":"ui","content-type":"application/json"},body:b?JSON.stringify(b):undefined}).then(r=>r.json());
+async function request(url,options){
+  const response=await fetch(url,options);
+  const data=await response.json();
+  if(response.status===401 && data.code==="session_expired") location.replace("/session-expired");
+  if(!response.ok) throw Object.assign(new Error(data.error||"Request failed."),{code:data.code});
+  return data;
+}
+const post=(u,b)=>request(u,{method:"POST",headers:{"x-requested-with":"ui","content-type":"application/json"},body:b?JSON.stringify(b):undefined}).catch(e=>{
+  if(e.code!=="session_expired") $("#action-error").textContent=e.message;
+  return null;
+});
 const el=(tag,props,...kids)=>{const e=document.createElement(tag);for(const k in (props||{})){const v=props[k];if(k==="class")e.className=v;else if(k.slice(0,2)==="on")e.addEventListener(k.slice(2),v);else e.setAttribute(k,v)}
   kids.flat().forEach(c=>{if(c!=null&&c!==false)e.append(c)});return e};
 const live=m=>{$("#live").textContent=m};
@@ -786,10 +807,10 @@ $("#copy").onclick=e=>copy(keyEl.value,e.target,"Copy key");
 $("#copybase").onclick=e=>copy($("#base").value,e.target,"Copy");
 $("#rotate").onclick=async()=>{
   if(!await confirmDlg({title:"Regenerate your key?",body:"Your current key stops working immediately. Anything using it will need the new one.",ok:"Regenerate"}))return;
-  const r=await post("/app/rotate");if(r.api_key){keyEl.value=r.api_key;live("New API key generated")}};
+  const r=await post("/app/rotate");if(r?.api_key){keyEl.value=r.api_key;live("New API key generated")}};
 
 /* session */
-$("#logout").onclick=()=>post("/app/logout").then(()=>{location="/"});
+$("#logout").onclick=()=>post("/app/logout").then(r=>{if(r?.ok)location="/"});
 $("#addacc").onclick=()=>{location="/auth/login?link=1"};
 const mailIn=$("#mail-in");
 
@@ -803,7 +824,7 @@ function renderAccounts(accs){
       el("button",{class:"btn sm",onclick:()=>{mailIn.value=a.email;loadInbox(a.email)}},"Open inbox"),
       el("button",{class:"btn sm btn-d",onclick:async()=>{
         if(!await confirmDlg({title:"Remove "+a.email+"?",body:"Google access is revoked and its key and stored data are deleted.",ok:"Remove",danger:true}))return;
-        post("/app/unlink",{email:a.email}).then(r=>{location=r.next?"/dashboard":"/"})}},"Remove"));
+        post("/app/unlink",{email:a.email}).then(r=>{if(r?.ok)location=r.next?"/dashboard":"/"})}},"Remove"));
     box.append(el("div",{class:"acct"},id,btns))})}
 $("#addacc").disabled=false;
 
@@ -816,9 +837,8 @@ function loadInbox(email){
   const box=$("#inbox");box.setAttribute("aria-busy","true");box.textContent="";box.append(skeleton(5));
   $("#mail-clear").hidden=!email;
   const retry=()=>el("button",{class:"btn",onclick:()=>loadInbox(email)},"Try again");
-  fetch("/app/inbox"+(email?"?email="+encodeURIComponent(email):""),{signal:ctl.signal}).then(r=>r.json()).then(d=>{
+  request("/app/inbox"+(email?"?email="+encodeURIComponent(email):""),{signal:ctl.signal}).then(d=>{
     box.textContent="";box.setAttribute("aria-busy","false");
-    if(d.error){box.append(el("div",{class:"state"},el("strong",null,"Couldn't load mail"),d.error,el("br"),retry()));return}
     $("#mb").textContent=d.mailbox||"";
     const filtered=!!d.mailbox&&!!d.account&&d.mailbox!==d.account;
     if(!d.messages.length){box.append(el("div",{class:"state"},el("strong",null,filtered?"Nothing sent to "+d.mailbox+" yet":"This inbox is empty"),filtered?"Mail addressed to this address will show up here.":"New mail will show up here."));live("No messages");return}
@@ -827,12 +847,12 @@ function loadInbox(email){
       el("div",{class:"msg-sub"},decodeHtml(m.subject)||"(no subject)"),
       el("div",{class:"msg-snip"},(filtered&&m.to?"to "+m.to+" — ":"")+decodeHtml(m.snippet)))));
     live(d.messages.length+" messages loaded")
-  }).catch(e=>{if(e.name==="AbortError")return;box.textContent="";box.setAttribute("aria-busy","false");box.append(el("div",{class:"state"},el("strong",null,"Couldn't load mail"),"Check your connection.",el("br"),retry()))})}
+  }).catch(e=>{if(e.name==="AbortError"||e.code==="session_expired")return;box.textContent="";box.setAttribute("aria-busy","false");box.append(el("div",{class:"state"},el("strong",null,"Couldn't load mail"),e.message,el("br"),e.code==="google_reauth_required"?el("a",{class:"btn",href:"/auth/login?link=1"},"Reconnect Google account"):retry()))})}
 $("#mail-apply").onclick=()=>loadInbox(mailIn.value.trim()||null);
 $("#mail-clear").onclick=()=>{mailIn.value="";loadInbox(null)};
 mailIn.addEventListener("keydown",e=>{if(e.key==="Enter")$("#mail-apply").click()});
 
-fetch("/app/state").then(r=>r.json()).then(s=>renderAccounts(s.accounts||[])).catch(()=>renderAccounts([]));
+request("/app/state").then(s=>renderAccounts(s.accounts)).catch(e=>{$("#accounts").textContent=e.message});
 loadInbox(null);
 })();`;
 
@@ -883,6 +903,15 @@ const memoize = (key, fn) => {
 // JSON syntax tint for the sample responses.
 const hl = (s) => esc(s).replace(/(&#34;(?:(?!&#34;).)*?&#34;)(\s*:)?/g, (_, str, colon) => (colon ? `<span class=k>${str}</span>${colon}` : `<span class=s>${str}</span>`));
 const code = (src, { html = false } = {}) => `<div class=cw><pre class=code><code>${html ? src : esc(src)}</code></pre></div>`;
+
+function sessionExpiredPage() {
+  const headers = clearedHeaders();
+  for (const [name, value] of Object.entries(SEC)) headers.set(name, value);
+  headers.set("content-type", "text/html; charset=utf-8");
+  headers.set("cache-control", "private, no-store");
+  const body = `${navPublic()}<main class=prose><h1>Session expired</h1><p>Sign in again to open your dashboard.</p><a class="btn btn-p" href=/auth/login>Sign in with Google</a></main>${footer}`;
+  return new Response(doc({ title: "Session expired — MailAPI", body }), { status: 401, headers });
+}
 
 function errPage(title, msg) {
   return privatePage(
@@ -1104,7 +1133,7 @@ function dashboardPage(user, origin, key, flash) {
   return doc({
     title: "Dashboard — MailAPI",
     scripts: ["app", "dash"],
-    body: `${navApp(user.email)}${flashHtml}
+    body: `${navApp(user.email)}${flashHtml}<div id=action-error role=alert></div>
 <main class=dash>
 <div class=col-main>
   <section class=panel aria-labelledby=h-inbox>
@@ -1163,7 +1192,7 @@ ${footer}`,
 
 async function appRoutes(req, env, url) {
   const user = await session(req, env);
-  if (!user) return err(401, "Not signed in");
+  if (!user) return json({ error: "Your session has expired. Sign in again.", code: "session_expired", login_url: "/auth/login" }, 401, { "cache-control": "no-store" });
   if (req.method === "POST" && !req.headers.get("x-requested-with")) return err(403, "Forbidden");
   const readBody = async () => {
     try { return await req.json(); } catch { return {}; }
@@ -1226,9 +1255,13 @@ export default {
         return new Response(a[1], { headers: { "content-type": `${a[0]}; charset=utf-8`, "cache-control": "public, max-age=31536000, immutable", ...SEC } });
       }
 
+      if (pathname === "/session-expired") {
+        if (await session(req, env)) return Response.redirect(new URL("/dashboard", url), 302);
+        return sessionExpiredPage();
+      }
       if (pathname === "/dashboard") {
         const user = await session(req, env);
-        if (!user) return new Response(null, { status: 302, headers: (() => { const h = clearedHeaders(); h.set("location", "/"); return h; })() });
+        if (!user) return sessionExpiredPage();
         const flash = url.searchParams.get("linked") ? { linked: url.searchParams.get("linked") } : url.searchParams.get("relinked") ? { relinked: true } : null;
         return privatePage(dashboardPage(user, url.origin, await readApiKey(env, user), flash));
       }
@@ -1243,7 +1276,7 @@ export default {
       }
       return err(404, "Not found");
     } catch (e) {
-      if (e.reauth) return err(401, `Google access expired or revoked. Re-authorize at ${url.origin}/auth/login`);
+      if (e.reauth) return json({ error: `Google access expired or was revoked. Re-authorize at ${url.origin}/auth/login`, code: "google_reauth_required" }, 401);
       return err(e.status || 500, e.message || "Internal error");
     }
   },
