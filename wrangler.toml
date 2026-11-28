@@ -2,6 +2,11 @@ name = "mailapi"
 main = "src/index.js"
 compatibility_date = "2025-01-01"
 
+[[rules]]
+type = "Data"
+globs = ["**/mailapi-logo.png"]
+fallthrough = true
+
 # Created 2026-10-07 — dedicated namespace for this worker (isolated from the old gmail-api worker's data)
 [[kv_namespaces]]
 binding = "KV"

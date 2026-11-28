@@ -1,6 +1,8 @@
 // MailAPI — your Gmail as a REST API · Cloudflare Worker
 // Bindings expected: KV, ENCRYPTION_KEY, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, (optional) SCOPES
 
+import mailapiLogo from "./mailapi-logo.png";
+
 const GOOGLE_AUTH = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN = "https://oauth2.googleapis.com/token";
 const GOOGLE_REVOKE = "https://oauth2.googleapis.com/revoke";
@@ -568,7 +570,7 @@ pre code{background:0;padding:0;font-size:inherit}
 .nav{display:flex;align-items:center;justify-content:space-between;gap:16px;max-width:1120px;margin:0 auto;padding:11px 22px}
 .brand{display:inline-flex;align-items:center;gap:9px;font:800 1.2rem var(--font-d);letter-spacing:-.025em;color:var(--ink);text-decoration:none}
 .brand b{color:var(--link);font-weight:800}
-.mark{color:var(--red);flex:none}
+.mark{flex:none;border-radius:6px}
 .nav-links{display:flex;align-items:center;gap:18px}
 .nav-links a:not(.btn){color:var(--ink2);text-decoration:none;font-weight:500}
 .nav-links a:not(.btn):hover,.nav-links a[aria-current]{color:var(--ink)}
@@ -862,23 +864,24 @@ const hash = (s) => {
   for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
   return (h >>> 0).toString(36);
 };
-const BUILD = hash(CSS + APP_JS + DASH_JS);
-const ASSETS = { "app.css": ["text/css", CSS], "app.js": ["text/javascript", APP_JS], "dash.js": ["text/javascript", DASH_JS] };
+const BUILD = hash(CSS + APP_JS + DASH_JS + new Uint8Array(mailapiLogo).join(","));
+const ASSETS = {
+  "app.css": ["text/css; charset=utf-8", CSS],
+  "app.js": ["text/javascript; charset=utf-8", APP_JS],
+  "dash.js": ["text/javascript; charset=utf-8", DASH_JS],
+  "mailapi-logo.png": ["image/png", mailapiLogo],
+};
 
 /* ─────────────────────────────── shared markup ─────────────────────────────── */
 
 const FONT_URL = "https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500..800&amp;display=swap";
-const FAVICON =
-  "data:image/svg+xml," +
-  encodeURIComponent(
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#1c47d6"/><rect x="6" y="9" width="20" height="14" rx="2.5" fill="none" stroke="#fff" stroke-width="2"/><path d="M7 11l9 7 9-7" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>'
-  );
-const MARK = `<svg class=mark width=26 height=26 viewBox="0 0 26 26" aria-hidden=true><rect x=1.5 y=4.5 width=23 height=17 rx=3 fill=none stroke=currentColor stroke-width=2 /><path d="M3 7.5l10 8 10-8" fill=none stroke=currentColor stroke-width=2 stroke-linejoin=round /></svg>`;
+const LOGO_URL = `/a/mailapi-logo.png?v=${BUILD}`;
+const MARK = `<img class=mark src="${LOGO_URL}" width=28 height=28 alt="">`;
 const GLOGO = `<svg width=18 height=18 viewBox="0 0 48 48" aria-hidden=true><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.9 2.4 30.4 0 24 0 14.6 0 6.5 5.4 2.6 13.2l7.9 6.1C12.4 13.6 17.7 9.5 24 9.5z"/><path fill="#4285F4" d="M46.1 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.4c-.5 2.9-2.2 5.3-4.6 6.9l7.4 5.7c4.3-4 6.9-9.9 6.9-17.1z"/><path fill="#FBBC05" d="M10.5 28.7c-.5-1.4-.8-3-.8-4.7s.3-3.2.8-4.7l-7.9-6.1C.9 16.4 0 20.1 0 24s.9 7.6 2.6 10.8l7.9-6.1z"/><path fill="#34A853" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7.4-5.7c-2.1 1.4-4.8 2.3-8.5 2.3-6.3 0-11.600-4.1-13.5-9.8l-7.900 6.100C6.5 42.6 14.6 48 24 48z"/></svg>`;
 const ARROW = `<svg class=arr width=24 height=14 viewBox="0 0 24 14" aria-hidden=true><path d="M1 7h20M16 2l5 5-5 5" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round /></svg>`;
 
 function doc({ title, desc = "", body, scripts = ["app"], head = "" }) {
-  return `<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>${esc(title)}</title><meta name=description content="${esc(desc)}"><meta name=theme-color content="#1a3fc4"><link rel=icon href="${FAVICON}"><link rel=preconnect href=https://fonts.googleapis.com><link rel=preconnect href=https://fonts.gstatic.com crossorigin><link rel=stylesheet href="/a/app.css?v=${BUILD}"><link rel=preload as=style href="${FONT_URL}" onload="this.onload=null;this.rel='stylesheet'"><noscript><link rel=stylesheet href="${FONT_URL}"></noscript>${head}</head><body>${body}${scripts.map((s) => `<script src="/a/${s}.js?v=${BUILD}" defer></script>`).join("")}</body></html>`;
+  return `<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>${esc(title)}</title><meta name=description content="${esc(desc)}"><meta name=theme-color content="#1a3fc4"><link rel=icon type=image/png sizes=120x120 href="${LOGO_URL}"><link rel=preconnect href=https://fonts.googleapis.com><link rel=preconnect href=https://fonts.gstatic.com crossorigin><link rel=stylesheet href="/a/app.css?v=${BUILD}"><link rel=preload as=style href="${FONT_URL}" onload="this.onload=null;this.rel='stylesheet'"><noscript><link rel=stylesheet href="${FONT_URL}"></noscript>${head}</head><body>${body}${scripts.map((s) => `<script src="/a/${s}.js?v=${BUILD}" defer></script>`).join("")}</body></html>`;
 }
 
 // Static pages are identical for everyone (no per-user work, no KV reads) so they can be cached hard.
@@ -1252,7 +1255,7 @@ export default {
       if (pathname.startsWith("/a/")) {
         const a = ASSETS[pathname.slice(3)];
         if (!a) return err(404, "Not found");
-        return new Response(a[1], { headers: { "content-type": `${a[0]}; charset=utf-8`, "cache-control": "public, max-age=31536000, immutable", ...SEC } });
+        return new Response(a[1], { headers: { "content-type": a[0], "cache-control": "public, max-age=31536000, immutable", ...SEC } });
       }
 
       if (pathname === "/session-expired") {
