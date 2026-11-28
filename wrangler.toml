@@ -4,7 +4,7 @@ compatibility_date = "2025-01-01"
 
 [[rules]]
 type = "Data"
-globs = ["**/mailapi-logo.png"]
+globs = ["**/mailapi-logo.png", "**/mailapi-favicon.png"]
 fallthrough = true
 
 # Created 2026-10-07 — dedicated namespace for this worker (isolated from the old gmail-api worker's data)

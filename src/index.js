@@ -2,6 +2,7 @@
 // Bindings expected: KV, ENCRYPTION_KEY, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, (optional) SCOPES
 
 import mailapiLogo from "./mailapi-logo.png";
+import mailapiFavicon from "./mailapi-favicon.png";
 
 const GOOGLE_AUTH = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN = "https://oauth2.googleapis.com/token";
@@ -864,24 +865,27 @@ const hash = (s) => {
   for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
   return (h >>> 0).toString(36);
 };
-const BUILD = hash(CSS + APP_JS + DASH_JS + new Uint8Array(mailapiLogo).join(","));
+const imageContent = [mailapiLogo, mailapiFavicon].map((image) => new Uint8Array(image).join(",")).join("|");
+const BUILD = hash(CSS + APP_JS + DASH_JS + imageContent);
 const ASSETS = {
   "app.css": ["text/css; charset=utf-8", CSS],
   "app.js": ["text/javascript; charset=utf-8", APP_JS],
   "dash.js": ["text/javascript; charset=utf-8", DASH_JS],
   "mailapi-logo.png": ["image/png", mailapiLogo],
+  "mailapi-favicon.png": ["image/png", mailapiFavicon],
 };
 
 /* ─────────────────────────────── shared markup ─────────────────────────────── */
 
 const FONT_URL = "https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500..800&amp;display=swap";
 const LOGO_URL = `/a/mailapi-logo.png?v=${BUILD}`;
-const MARK = `<img class=mark src="${LOGO_URL}" width=28 height=28 alt="">`;
+const FAVICON_URL = `/a/mailapi-favicon.png?v=${BUILD}`;
+const MARK = `<img class=mark src="${LOGO_URL}" width=42 height=42 alt="">`;
 const GLOGO = `<svg width=18 height=18 viewBox="0 0 48 48" aria-hidden=true><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.9 2.4 30.4 0 24 0 14.6 0 6.5 5.4 2.6 13.2l7.9 6.1C12.4 13.6 17.7 9.5 24 9.5z"/><path fill="#4285F4" d="M46.1 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.4c-.5 2.9-2.2 5.3-4.6 6.9l7.4 5.7c4.3-4 6.9-9.9 6.9-17.1z"/><path fill="#FBBC05" d="M10.5 28.7c-.5-1.4-.8-3-.8-4.7s.3-3.2.8-4.7l-7.9-6.1C.9 16.4 0 20.1 0 24s.9 7.6 2.6 10.8l7.9-6.1z"/><path fill="#34A853" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7.4-5.7c-2.1 1.4-4.8 2.3-8.5 2.3-6.3 0-11.600-4.1-13.5-9.8l-7.900 6.100C6.5 42.6 14.6 48 24 48z"/></svg>`;
 const ARROW = `<svg class=arr width=24 height=14 viewBox="0 0 24 14" aria-hidden=true><path d="M1 7h20M16 2l5 5-5 5" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round /></svg>`;
 
 function doc({ title, desc = "", body, scripts = ["app"], head = "" }) {
-  return `<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>${esc(title)}</title><meta name=description content="${esc(desc)}"><meta name=theme-color content="#1a3fc4"><link rel=icon type=image/png sizes=120x120 href="${LOGO_URL}"><link rel=preconnect href=https://fonts.googleapis.com><link rel=preconnect href=https://fonts.gstatic.com crossorigin><link rel=stylesheet href="/a/app.css?v=${BUILD}"><link rel=preload as=style href="${FONT_URL}" onload="this.onload=null;this.rel='stylesheet'"><noscript><link rel=stylesheet href="${FONT_URL}"></noscript>${head}</head><body>${body}${scripts.map((s) => `<script src="/a/${s}.js?v=${BUILD}" defer></script>`).join("")}</body></html>`;
+  return `<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>${esc(title)}</title><meta name=description content="${esc(desc)}"><meta name=theme-color content="#1a3fc4"><link rel=icon type=image/png sizes=64x64 href="${FAVICON_URL}"><link rel=preconnect href=https://fonts.googleapis.com><link rel=preconnect href=https://fonts.gstatic.com crossorigin><link rel=stylesheet href="/a/app.css?v=${BUILD}"><link rel=preload as=style href="${FONT_URL}" onload="this.onload=null;this.rel='stylesheet'"><noscript><link rel=stylesheet href="${FONT_URL}"></noscript>${head}</head><body>${body}${scripts.map((s) => `<script src="/a/${s}.js?v=${BUILD}" defer></script>`).join("")}</body></html>`;
 }
 
 // Static pages are identical for everyone (no per-user work, no KV reads) so they can be cached hard.
