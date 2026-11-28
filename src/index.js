@@ -201,7 +201,11 @@ async function gmail(env, user, path, init = {}) {
 async function gmailJson(env, user, path, init) {
   const res = await gmail(env, user, path, init);
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw Object.assign(new Error(data.error?.message || "Gmail error"), { status: res.status });
+  if (!res.ok) {
+    const scopeRejected = res.status === 403 && Array.isArray(data.error?.details) &&
+      data.error.details.some((detail) => detail?.reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT");
+    throw Object.assign(new Error(data.error?.message || "Gmail error"), { status: res.status, reauth: res.status === 401 || scopeRejected });
+  }
   return data;
 }
 
@@ -230,10 +234,24 @@ function clearedHeaders() {
 }
 
 async function login(req, url, env) {
+  const requestedMailbox = url.searchParams.get("reauthorize");
+  const reauthorize = requestedMailbox !== null;
   const linkMode = url.searchParams.get("link") === "1";
-  if (linkMode && !(await session(req, env))) return sessionExpiredPage();
-  const state = (linkMode ? "ln" : "lo") + randomToken(14);
-  await env.KV.put(`state:${state}`, "1", { expirationTtl: 600 });
+  const sessUser = linkMode || reauthorize ? await session(req, env) : null;
+  if ((linkMode || reauthorize) && !sessUser) return sessionExpiredPage();
+  const state = (reauthorize ? "ra" : linkMode ? "ln" : "lo") + randomToken(14);
+  let record = "1";
+  let loginHint;
+  if (reauthorize) {
+    const { account, alias } = await resolveMailbox(env, sessUser, requestedMailbox);
+    loginHint = account.email;
+    record = JSON.stringify({
+      sessionSub: sessUser.sub,
+      accountSub: account.sub,
+      mailbox: requestedMailbox ? alias || account.email : "",
+    });
+  }
+  await env.KV.put(`state:${state}`, record, { expirationTtl: 600 });
   const p = new URLSearchParams({
     client_id: env.GOOGLE_CLIENT_ID,
     redirect_uri: `${url.origin}/auth/callback`,
@@ -243,6 +261,7 @@ async function login(req, url, env) {
     prompt: "consent", // always: guarantees a refresh token for the account in play
     state,
   });
+  if (loginHint) p.set("login_hint", loginHint);
   return Response.redirect(`${GOOGLE_AUTH}?${p}`, 302);
 }
 
@@ -250,13 +269,23 @@ async function callback(req, url, env) {
   const code = url.searchParams.get("code");
   const state = url.searchParams.get("state") || "";
   if (url.searchParams.get("error"))
-    return errPage("Authorization failed", `Google said: ${url.searchParams.get("error")} ("access_denied" means the permission was declined)`);
-  if (!code || !state || !(await env.KV.get(`state:${state}`)))
-    return errPage("Invalid or expired state", "Start again from the sign-in button.");
+    return errPage("Authorization failed", `Google said: ${url.searchParams.get("error")} ("access_denied" means the permission was declined)`, state.startsWith("ra") ? "/dashboard" : "/");
+  const record = code && state ? await env.KV.get(`state:${state}`) : null;
+  if (!record)
+    return state.startsWith("ra")
+      ? errPage("Reauthorization expired", "Start again from Reauthorize on the dashboard.", "/dashboard")
+      : errPage("Invalid or expired state", "Start again from the sign-in button.");
   await env.KV.delete(`state:${state}`);
   const linkMode = state.startsWith("ln");
-  const sessUser = linkMode ? await session(req, env) : null;
-  if (linkMode && !sessUser) return sessionExpiredPage();
+  const reauthorize = state.startsWith("ra") ? JSON.parse(record) : null;
+  const sessUser = linkMode || reauthorize ? await session(req, env) : null;
+  if ((linkMode || reauthorize) && !sessUser) return sessionExpiredPage();
+  let reconnectAccount;
+  if (reauthorize) {
+    if (sessUser.sub !== reauthorize.sessionSub) return sessionExpiredPage();
+    reconnectAccount = (await linkedUsers(env, sessUser)).find((account) => account.sub === reauthorize.accountSub);
+    if (!reconnectAccount) return errPage("Account no longer linked", "Open the dashboard and choose a linked account.", "/dashboard");
+  }
 
   const res = await fetch(GOOGLE_TOKEN, {
     method: "POST",
@@ -270,14 +299,29 @@ async function callback(req, url, env) {
     }),
   });
   const tokens = await res.json();
-  if (!res.ok) return errPage("Token exchange failed", tokens.error_description || tokens.error || "unknown");
+  if (!res.ok) return errPage("Token exchange failed", tokens.error_description || tokens.error || "unknown", reauthorize ? "/dashboard" : "/");
   const claims = JSON.parse(dec.decode(fromB64u(tokens.id_token.split(".")[1])));
   const email = (claims.email || "").toLowerCase();
+  const expires_at = Date.now() + tokens.expires_in * 1e3;
+  if (reconnectAccount) {
+    if (claims.sub !== reconnectAccount.sub || email !== reconnectAccount.email.toLowerCase())
+      return errPage("Choose the linked Google account", `Select ${reconnectAccount.email} when you reauthorize.`, "/dashboard");
+    if (!tokens.refresh_token)
+      return errPage("Google did not renew access", "Try reauthorizing this account again from the dashboard.", "/dashboard");
+    await putUser(env, {
+      ...reconnectAccount,
+      access_token: tokens.access_token,
+      expires_at,
+      refresh_token: await encrypt(env, tokens.refresh_token),
+    });
+    const query = new URLSearchParams({ reauthorized: reconnectAccount.email });
+    if (reauthorize.mailbox) query.set("mailbox", reauthorize.mailbox);
+    return Response.redirect(new URL(`/dashboard?${query}`, url), 302);
+  }
   const existing = await getUser(env, claims.sub);
   if (!tokens.refresh_token && !existing)
     return errPage("No refresh token returned", "Open myaccount.google.com/permissions, remove MailAPI, then sign in again.");
 
-  const expires_at = Date.now() + tokens.expires_in * 1e3;
   let user,
     flash = "",
     sessSub = null;
@@ -627,12 +671,15 @@ pre.code .k{color:#ffb4a8}pre.code .s{color:#9fd8ff}pre.code .m{color:#8f9bd1}
 .sec{max-width:1120px;margin:0 auto;padding:92px 22px 0}
 .sec h2{font-size:clamp(1.8rem,3.6vw,2.6rem);margin-bottom:10px}
 .sub{color:var(--ink2);max-width:58ch;margin:0 0 30px;font-size:1.04rem}
-.route{list-style:none;margin:0;padding:0;display:grid;gap:10px}
-.route li{display:grid;grid-template-columns:minmax(0,1fr) 28px minmax(0,.8fr) 28px minmax(0,1.25fr);gap:12px;align-items:center;padding:14px 16px;background:var(--surface);border:1px solid var(--line);border-radius:12px}
-.route .col{font-size:.74rem;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--ink2);padding:0 16px;background:0;border:0}
-.addr{display:inline-block;max-width:100%;font:13px var(--mono);padding:6px 10px;border:1px dashed var(--ink2);border-radius:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.box{font:600 13px var(--mono);padding:6px 10px;background:var(--ink);color:var(--paper);border-radius:6px;display:inline-block}
-.arr{color:var(--red);display:block;margin:auto}
+.route{list-style:none;margin:0;padding:0;background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.route li{display:grid;grid-template-columns:minmax(0,1fr) 24px minmax(0,.77fr) 24px minmax(0,1.25fr);gap:12px;align-items:center;padding:14px 18px}
+.route li+li{border-top:1px solid var(--line)}
+.route .col{background:var(--sunk);color:var(--ink2);font-size:.76rem;font-weight:700;padding-block:10px}
+.route-value{min-width:0}
+.route-value code{background:none;padding:0;overflow-wrap:anywhere;font-size:.82rem}
+.route-value:nth-child(3) code{background:var(--sunk);color:var(--link);display:inline-block;padding:4px 8px;border-radius:6px;font-weight:650}
+.route-label{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.route .arr{color:var(--red);display:block;margin:auto;width:18px}
 .caps{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 56px;margin:0}
 .caps div{padding:22px 0;border-top:1px solid var(--line)}
 .caps dt{font:700 1.15rem var(--font-d);letter-spacing:-.01em;margin-bottom:4px}
@@ -744,8 +791,10 @@ dialog .row{justify-content:flex-end}
 }
 @media(max-width:700px){
   .route .col{display:none}
-  .route li{grid-template-columns:1fr;gap:6px}
-  .arr{transform:rotate(90deg);margin:0}
+  .route li{grid-template-columns:1fr;gap:10px;padding:14px}
+  .route li:nth-child(2){border-top:0}
+  .route .arr{display:none}
+  .route-label{position:static;display:block;width:auto;height:auto;clip-path:none;color:var(--ink2);font-size:.74rem;font-weight:650}
   .sec{padding-top:64px}
 }
 #action-error:not(:empty){margin:16px auto;padding:0 16px;color:var(--dg)}
@@ -782,7 +831,7 @@ async function request(url,options){
   const response=await fetch(url,options);
   const data=await response.json();
   if(response.status===401 && data.code==="session_expired") location.replace("/session-expired");
-  if(!response.ok) throw Object.assign(new Error(data.error||"Request failed."),{code:data.code});
+  if(!response.ok) throw Object.assign(new Error(data.error||"Request failed."),{code:data.code,status:response.status});
   return data;
 }
 const post=(u,b)=>request(u,{method:"POST",headers:{"x-requested-with":"ui","content-type":"application/json"},body:b?JSON.stringify(b):undefined}).catch(e=>{
@@ -792,6 +841,7 @@ const post=(u,b)=>request(u,{method:"POST",headers:{"x-requested-with":"ui","con
 const el=(tag,props,...kids)=>{const e=document.createElement(tag);for(const k in (props||{})){const v=props[k];if(k==="class")e.className=v;else if(k.slice(0,2)==="on")e.addEventListener(k.slice(2),v);else e.setAttribute(k,v)}
   kids.flat().forEach(c=>{if(c!=null&&c!==false)e.append(c)});return e};
 const live=m=>{$("#live").textContent=m};
+const reauthorizeUrl=email=>"/auth/login?reauthorize="+encodeURIComponent(email||"");
 const decodeHtml=s=>{const t=document.createElement("textarea");t.innerHTML=s||"";return t.value};
 const copy=async(text,btn,label)=>{label=label||btn.textContent;try{await navigator.clipboard.writeText(text);btn.textContent="Copied"}catch(e){btn.textContent="Press Ctrl+C"}setTimeout(()=>btn.textContent=label,1600)};
 const skeleton=n=>{const f=document.createDocumentFragment();for(let i=0;i<n;i++)f.append(el("div",{class:"sk-row"},el("i"),el("i")));return f};
@@ -823,8 +873,9 @@ function renderAccounts(accs){
   if(!accs.length){box.textContent="No accounts.";return}
   accs.forEach(a=>{
     const id=el("div",{class:"acct-id"},el("span",{class:"av","aria-hidden":"true"},a.email[0]),el("span",{class:"e"},a.email));
-    const btns=el("div",{class:"row nw"},
-      el("button",{class:"btn sm",onclick:()=>{mailIn.value=a.email;loadInbox(a.email)}},"Open inbox"),
+    const btns=el("div",{class:"row"},
+      el("button",{class:"btn sm","aria-label":"Open inbox for "+a.email,onclick:()=>{mailIn.value=a.email;loadInbox(a.email)}},"Open inbox"),
+      el("a",{class:"btn sm",href:reauthorizeUrl(a.email),"aria-label":"Reauthorize "+a.email},"Reauthorize"),
       el("button",{class:"btn sm btn-d",onclick:async()=>{
         if(!await confirmDlg({title:"Remove "+a.email+"?",body:"Google access is revoked and its key and stored data are deleted.",ok:"Remove",danger:true}))return;
         post("/app/unlink",{email:a.email}).then(r=>{if(r?.ok)location=r.next?"/dashboard":"/"})}},"Remove"));
@@ -850,13 +901,23 @@ function loadInbox(email){
       el("div",{class:"msg-sub"},decodeHtml(m.subject)||"(no subject)"),
       el("div",{class:"msg-snip"},(filtered&&m.to?"to "+m.to+" — ":"")+decodeHtml(m.snippet)))));
     live(d.messages.length+" messages loaded")
-  }).catch(e=>{if(e.name==="AbortError"||e.code==="session_expired")return;box.textContent="";box.setAttribute("aria-busy","false");box.append(el("div",{class:"state"},el("strong",null,"Couldn't load mail"),e.message,el("br"),e.code==="google_reauth_required"?el("a",{class:"btn",href:"/auth/login?link=1"},"Reconnect Google account"):retry()))})}
+  }).catch(e=>{
+    if(e.name==="AbortError"||e.code==="session_expired")return;
+    box.textContent="";box.setAttribute("aria-busy","false");
+    const needsAccess=e.code==="google_reauth_required"||e.status===401;
+    const recovery=needsAccess?el("a",{class:"btn btn-p",href:reauthorizeUrl(email)},"Reauthorize Google access"):retry();
+    box.append(el("div",{class:"state"},
+      el("strong",null,needsAccess?"Google access needs to be renewed":"Couldn't load mail"),
+      needsAccess?"Reauthorize this mailbox to load your messages.":e.message,
+      el("br"),recovery));
+  })}
 $("#mail-apply").onclick=()=>loadInbox(mailIn.value.trim()||null);
 $("#mail-clear").onclick=()=>{mailIn.value="";loadInbox(null)};
 mailIn.addEventListener("keydown",e=>{if(e.key==="Enter")$("#mail-apply").click()});
 
 request("/app/state").then(s=>renderAccounts(s.accounts)).catch(e=>{$("#accounts").textContent=e.message});
-loadInbox(null);
+mailIn.value=$(".dash").dataset.mailbox;
+loadInbox(mailIn.value||null);
 })();`;
 
 // Content-hashed version string: assets are cached "immutable" and bust automatically on any change.
@@ -920,9 +981,10 @@ function sessionExpiredPage() {
   return new Response(doc({ title: "Session expired — MailAPI", body }), { status: 401, headers });
 }
 
-function errPage(title, msg) {
+function errPage(title, msg, returnTo = "/") {
+  const label = returnTo === "/dashboard" ? "Back to dashboard" : "Back to MailAPI";
   return privatePage(
-    doc({ title: `${title} — MailAPI`, body: `${navPublic()}<main class=prose><h1>${esc(title)}</h1><p class=muted>${esc(msg)}</p><p><a class="btn btn-p" href=/>Back to MailAPI</a></p></main>${footer}` })
+    doc({ title: `${title} — MailAPI`, body: `${navPublic()}<main class=prose><h1>${esc(title)}</h1><p class=muted>${esc(msg)}</p><p><a class="btn btn-p" href="${esc(returnTo)}">${label}</a></p></main>${footer}` })
   );
 }
 
@@ -938,7 +1000,8 @@ function homePage(origin) {
   const panel = (n, curl, out, hidden) =>
     `<div role=tabpanel id=p${n} aria-labelledby=b${n}${hidden ? " hidden" : ""}>${code(curl)}${code(hl(out), { html: true }).replace("<pre class=code>", "<pre class=code aria-label='Sample response'>")}</div>`;
   const postmark = `<svg class=postmark viewBox="0 0 64 64" aria-hidden=true><circle cx=32 cy=32 r=29 fill=none stroke=currentColor stroke-width=2 /><circle cx=32 cy=32 r=23 fill=none stroke=currentColor stroke-width=1 stroke-dasharray="2 3" /><text x=32 y=33 text-anchor=middle font-size=15 font-weight=800 fill=currentColor>200</text><text x=32 y=45 text-anchor=middle font-size=9 font-weight=700 letter-spacing=1.5 fill=currentColor>OK</text></svg>`;
-  const route = (a, b, c) => `<li><span class=addr>${esc(a)}</span>${ARROW}<span class=box>${esc(b)}</span>${ARROW}<span class=addr>${esc(c)}</span></li>`;
+  const routeValue = (label, value) => `<span class=route-value><span class=route-label>${label}</span><code>${esc(value)}</code></span>`;
+  const route = (address) => `<li>${routeValue("Alias address", address)}${ARROW}${routeValue("Delivered to", "you@gmail.com")}${ARROW}${routeValue("API query", `?email=${encodeURIComponent(address)}`)}</li>`;
 
   return doc({
     title: "MailAPI — Your Gmail, as a REST API",
@@ -966,11 +1029,11 @@ function homePage(origin) {
 <section class=sec>
   <h2>One inbox, unlimited addresses.</h2>
   <p class=sub>Gmail ignores dots and anything after the <code>+</code>. Hand every site its own address, then ask the API for just that address.</p>
-  <ul class=route aria-label="How aliases route">
-    <li class=col aria-hidden=true><span>Address you give a site</span><span></span><span>Lands in</span><span></span><span>Query it with</span></li>
-    ${route("you+netflix@gmail.com", "you@gmail.com", "?email=you+netflix@gmail.com")}
-    ${route("y.o.u+shop@gmail.com", "you@gmail.com", "?email=y.o.u+shop@gmail.com")}
-    ${route("you+ci@gmail.com", "you@gmail.com", "?email=you+ci@gmail.com")}
+  <ul class=route role=list aria-label="How aliases route">
+    <li class=col aria-hidden=true><span>Alias address</span><span></span><span>Delivered to</span><span></span><span>API query</span></li>
+    ${route("you+netflix@gmail.com")}
+    ${route("y.o.u+shop@gmail.com")}
+    ${route("you+ci@gmail.com")}
   </ul>
 </section>
 
@@ -1127,12 +1190,12 @@ function termsPage() {
   );
 }
 
-function dashboardPage(user, origin, key, flash) {
-  const flashHtml = flash?.linked
-    ? `<div class=flash role=status><div>Linked ${esc(flash.linked)}. It now shares this dashboard and key.</div></div>`
-    : flash?.relinked
-      ? `<div class=flash role=status><div>Address updated. Your key was rotated because your Google address changed.</div></div>`
-      : "";
+function dashboardPage(user, origin, key, flash, mailbox) {
+  let notice = "";
+  if (flash.reauthorized) notice = `Google access renewed for ${flash.reauthorized}.`;
+  else if (flash.linked) notice = `Linked ${flash.linked}. It now shares this dashboard and key.`;
+  else if (flash.relinked) notice = "Address updated. Your key was rotated because your Google address changed.";
+  const flashHtml = notice ? `<div class=flash role=status><div>${esc(notice)}</div></div>` : "";
   const sk = `<div class=sk-row><i></i><i></i></div>`.repeat(5);
   const O = esc(origin);
   const qs = (n, label, src, hidden) =>
@@ -1141,7 +1204,7 @@ function dashboardPage(user, origin, key, flash) {
     title: "Dashboard — MailAPI",
     scripts: ["app", "dash"],
     body: `${navApp(user.email)}${flashHtml}<div id=action-error role=alert></div>
-<main class=dash>
+<main class=dash data-mailbox="${esc(mailbox)}">
 <div class=col-main>
   <section class=panel aria-labelledby=h-inbox>
     <div class=ph><h2 id=h-inbox>Inbox</h2><span class="muted hide-s" style="font-size:.84rem" id=mb></span></div>
@@ -1183,7 +1246,7 @@ function dashboardPage(user, origin, key, flash) {
     <div class=pb>
       <div id=accounts class=muted>Loading…</div>
       <div style="margin-top:14px"><button id=addacc class=btn type=button>${GLOGO} Link another account</button></div>
-      <p class=hint>All linked accounts share this key and stay live together. “Open inbox” only changes which one you view here.</p>
+      <p class=hint>All linked accounts share this key. Use Reauthorize to renew Google access for an account.</p>
     </div>
   </section>
 
@@ -1269,11 +1332,16 @@ export default {
       if (pathname === "/dashboard") {
         const user = await session(req, env);
         if (!user) return sessionExpiredPage();
-        const flash = url.searchParams.get("linked") ? { linked: url.searchParams.get("linked") } : url.searchParams.get("relinked") ? { relinked: true } : null;
-        return privatePage(dashboardPage(user, url.origin, await readApiKey(env, user), flash));
+        const flash = {
+          reauthorized: url.searchParams.get("reauthorized"),
+          linked: url.searchParams.get("linked"),
+          relinked: url.searchParams.get("relinked"),
+        };
+        const mailbox = flash.reauthorized ? url.searchParams.get("mailbox") || "" : "";
+        return privatePage(dashboardPage(user, url.origin, await readApiKey(env, user), flash, mailbox));
       }
-      if (pathname === "/auth/login") return login(req, url, env);
-      if (pathname === "/auth/callback") return callback(req, url, env);
+      if (pathname === "/auth/login") return await login(req, url, env);
+      if (pathname === "/auth/callback") return await callback(req, url, env);
       if (pathname.startsWith("/app/")) return await appRoutes(req, env, url);
 
       if (pathname.startsWith("/v1/")) {
